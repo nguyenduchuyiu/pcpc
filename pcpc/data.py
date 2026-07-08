@@ -288,7 +288,7 @@ class PreprocessedPCPCDataset(Dataset):
         if not self.path.exists():
             raise FileNotFoundError(f"Missing {self.path}. Run preprocess.py first.")
         self.mode = mode
-        data = torch.load(self.path, map_location="cpu")
+        data = torch.load(self.path, map_location="cpu", weights_only=False)
         required = {"local_rgb", "ctx_rgb", "ctx_mask", "y"}
         missing = required - set(data)
         if missing:

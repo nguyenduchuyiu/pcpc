@@ -129,7 +129,7 @@ class PromptedCoralPointClassifier(nn.Module):
         )
 
     def _load_rgb_checkpoint(self, path: str):
-        ckpt = torch.load(Path(path), map_location="cpu")
+        ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
         if isinstance(ckpt, dict):
             for key in ["model", "state_dict", "teacher", "student"]:
                 if key in ckpt and isinstance(ckpt[key], dict):
