@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+.venv/
+venv/
+
+outputs/
+runs/
+checkpoints/
+
+*.pth
+*.pt
+red_sea_bleaching_2024
+CoralSRT/
+coralscapes_bleached_only
