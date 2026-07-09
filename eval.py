@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from pcpc.data import CoralscapesPointDataset
+from pcpc.data import PreprocessedPCPCDataset
 from pcpc.model import PromptedCoralPointClassifier
 from train import compute_binary_metrics
 
@@ -17,34 +16,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--split", default="test")
-    ap.add_argument("--hf_name", default="EPFL-ECEO/coralscapes")
-    ap.add_argument("--cache_dir", default=None)
-    ap.add_argument("--label2color_json", default=None)
-    ap.add_argument("--max_images", type=int, default=None)
+    ap.add_argument("--data_dir", default=None)
+    ap.add_argument("--max_samples", type=int, default=None)
     ap.add_argument("--batch_size", type=int, default=32)
     ap.add_argument("--num_workers", type=int, default=4)
-    ap.add_argument("--samples_per_image_eval", type=int, default=50)
-    ap.add_argument("--balanced_eval", action="store_true")
-    ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     train_args = ckpt["args"]
 
-    ds = CoralscapesPointDataset(
+    ds = PreprocessedPCPCDataset(
+        data_dir=args.data_dir or train_args["data_dir"],
         split=args.split,
-        hf_name=args.hf_name,
-        cache_dir=args.cache_dir,
-        label2color_json=args.label2color_json,
-        input_size=train_args["input_size"],
-        local_crop=train_args["local_crop"],
-        context_crop=train_args["context_crop"],
         mode="eval",
-        samples_per_image_eval=args.samples_per_image_eval,
-        balanced_eval=args.balanced_eval,
-        min_distance=train_args["min_distance"],
-        seed=args.seed,
-        max_images=args.max_images,
+        max_samples=args.max_samples,
     )
     loader = DataLoader(
         ds,

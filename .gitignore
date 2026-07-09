@@ -14,3 +14,6 @@ checkpoints/
 red_sea_bleaching_2024
 CoralSRT/
 coralscapes_bleached_only
+
+*.zip 
+/data_preprocessed

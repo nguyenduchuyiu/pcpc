@@ -10,18 +10,17 @@ import timm
 
 
 class MaskBiasedCrossAttention(nn.Module):
-    """Single-query cross-attention with a coral-mask additive bias.
+    """Single-query cross-attention with a soft coral-mask additive prior.
 
     q:          [B, D]
     kv_tokens:  [B, N, D]
     mask_token: [B, N], values in [0, 1], where 1 = coral, 0 = non-coral
 
-    Non-coral tokens receive a negative additive attention bias. This makes the
-    point query attend primarily to coral tokens while keeping the operation
-    differentiable and avoiding a brittle hard mask.
+    Coral and boundary tokens receive a small positive additive attention bias.
+    Background tokens are still visible to attention.
     """
 
-    def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.0, mask_bias: float = 8.0):
+    def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.0):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError("dim must be divisible by num_heads")
@@ -29,7 +28,7 @@ class MaskBiasedCrossAttention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = self.head_dim ** -0.5
-        self.mask_bias = float(mask_bias)
+        self.raw_lambda = nn.Parameter(torch.tensor(-1.0986123))
 
         self.q_proj = nn.Linear(dim, dim)
         self.k_proj = nn.Linear(dim, dim)
@@ -37,6 +36,21 @@ class MaskBiasedCrossAttention(nn.Module):
         self.out_proj = nn.Linear(dim, dim)
         self.attn_drop = nn.Dropout(dropout)
         self.proj_drop = nn.Dropout(dropout)
+
+    @staticmethod
+    def make_soft_prior(mask_tokens: torch.Tensor) -> torch.Tensor:
+        """Return [B,N] prior with high values on coral tissue and mask boundaries."""
+        B, N = mask_tokens.shape
+        side = int(N ** 0.5)
+        if side * side != N:
+            raise RuntimeError("Expected square ViT patch grid.")
+
+        coral = mask_tokens.float().clamp(0.0, 1.0).view(B, 1, side, side)
+        local_max = F.max_pool2d(coral, kernel_size=3, stride=1, padding=1)
+        local_min = -F.max_pool2d(-coral, kernel_size=3, stride=1, padding=1)
+        boundary = local_max - local_min
+        prior = torch.maximum(coral, boundary)
+        return prior.flatten(1)
 
     def forward(self, q: torch.Tensor, kv_tokens: torch.Tensor, mask_tokens: torch.Tensor) -> torch.Tensor:
         B, N, D = kv_tokens.shape
@@ -47,9 +61,10 @@ class MaskBiasedCrossAttention(nn.Module):
 
         attn = (q @ k.transpose(-2, -1)) * self.scale  # [B,H,1,N]
 
-        # coral=1 -> 0 bias; non-coral=0 -> -mask_bias penalty
-        bias = (mask_tokens.float().clamp(0.0, 1.0) - 1.0) * self.mask_bias  # [B,N]
-        attn = attn + bias[:, None, None, :]
+        # Soft spatial prior: boost coral/boundary tokens without suppressing background.
+        lambda_mask = 2.0 * torch.sigmoid(self.raw_lambda)
+        bias = self.make_soft_prior(mask_tokens)  # [B,N]
+        attn = attn + lambda_mask * bias[:, None, None, :]
 
         attn = attn.softmax(dim=-1)
         attn = self.attn_drop(attn)
@@ -92,7 +107,6 @@ class PromptedCoralPointClassifier(nn.Module):
         dropout: float = 0.2,
         freeze_rgb_encoder: bool = False,
         num_heads: int = 8,
-        mask_bias: float = 8.0,
     ):
         super().__init__()
         self.rgb_encoder = timm.create_model(
@@ -116,7 +130,6 @@ class PromptedCoralPointClassifier(nn.Module):
             dim=self.feat_dim,
             num_heads=num_heads,
             dropout=dropout,
-            mask_bias=mask_bias,
         )
 
         fused_dim = self.feat_dim * 2  # local point evidence + mask-biased context evidence

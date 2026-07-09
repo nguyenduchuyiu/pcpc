@@ -8,7 +8,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from pcpc.data import CoralscapesPointDataset
+from pcpc.data import PreprocessedPCPCDataset
 from pcpc.model import PromptedCoralPointClassifier
 from pcpc.utils import seed_everything
 
@@ -64,26 +64,16 @@ def run_epoch(model, loader, criterion, optimizer, device, train: bool):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out_dir", default="runs/pcpc_lite")
-    ap.add_argument("--hf_name", default="EPFL-ECEO/coralscapes")
-    ap.add_argument("--cache_dir", default=None)
-    ap.add_argument("--label2color_json", default=None)
+    ap.add_argument("--data_dir", default="data_preprocessed")
     ap.add_argument("--train_split", default="train")
     ap.add_argument("--val_split", default="validation")
-    ap.add_argument("--max_train_images", type=int, default=None)
-    ap.add_argument("--max_val_images", type=int, default=None)
+    ap.add_argument("--max_train_samples", type=int, default=None)
+    ap.add_argument("--max_val_samples", type=int, default=None)
 
     ap.add_argument("--model_name", default="vit_base_patch16_224.augreg2_in21k_ft_in1k")
     ap.add_argument("--rgb_ckpt", default=None, help="Optional coral-pretrained ViT checkpoint")
     ap.add_argument("--no_timm_pretrained", action="store_true")
     ap.add_argument("--freeze_rgb_encoder", action="store_true")
-
-    ap.add_argument("--input_size", type=int, default=224)
-    ap.add_argument("--local_crop", type=int, default=224)
-    ap.add_argument("--context_crop", type=int, default=512)
-    ap.add_argument("--samples_per_class_per_image", type=int, default=8)
-    ap.add_argument("--samples_per_image_eval", type=int, default=50)
-    ap.add_argument("--balanced_eval", action="store_true")
-    ap.add_argument("--min_distance", type=int, default=32)
 
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch_size", type=int, default=128)
@@ -102,37 +92,17 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    train_ds = CoralscapesPointDataset(
+    train_ds = PreprocessedPCPCDataset(
+        data_dir=args.data_dir,
         split=args.train_split,
-        hf_name=args.hf_name,
-        cache_dir=args.cache_dir,
-        label2color_json=args.label2color_json,
-        input_size=args.input_size,
-        local_crop=args.local_crop,
-        context_crop=args.context_crop,
         mode="train",
-        samples_per_class_per_image=args.samples_per_class_per_image,
-        samples_per_image_eval=args.samples_per_image_eval,
-        balanced_eval=False,
-        min_distance=args.min_distance,
-        seed=args.seed,
-        max_images=args.max_train_images,
+        max_samples=args.max_train_samples,
     )
-    val_ds = CoralscapesPointDataset(
+    val_ds = PreprocessedPCPCDataset(
+        data_dir=args.data_dir,
         split=args.val_split,
-        hf_name=args.hf_name,
-        cache_dir=args.cache_dir,
-        label2color_json=args.label2color_json,
-        input_size=args.input_size,
-        local_crop=args.local_crop,
-        context_crop=args.context_crop,
         mode="eval",
-        samples_per_class_per_image=args.samples_per_class_per_image,
-        samples_per_image_eval=args.samples_per_image_eval,
-        balanced_eval=args.balanced_eval,
-        min_distance=args.min_distance,
-        seed=args.seed,
-        max_images=args.max_val_images,
+        max_samples=args.max_val_samples,
     )
 
     train_loader = DataLoader(
