@@ -30,7 +30,7 @@ class PreprocessedPCPCDataset(Dataset):
         self.mode = mode
 
         data = torch.load(self.path, map_location="cpu", weights_only=False)
-        required = {"local_rgb", "ctx_rgb", "ctx_mask", "y"}
+        required = {"local_rgb", "ctx_rgb", "ctx_prompt", "y"}
         missing = required - set(data)
         if missing:
             raise KeyError(f"Missing keys in {self.path}: {sorted(missing)}")
@@ -40,7 +40,7 @@ class PreprocessedPCPCDataset(Dataset):
             n = min(int(max_samples), n)
         self.local_rgb = data["local_rgb"][:n]
         self.ctx_rgb = data["ctx_rgb"][:n]
-        self.ctx_mask = data["ctx_mask"][:n]
+        self.ctx_prompt = data["ctx_prompt"][:n]
         self.y = data["y"][:n].long()
 
         self.normalize = transforms.Normalize(
@@ -62,25 +62,25 @@ class PreprocessedPCPCDataset(Dataset):
         self,
         local_rgb: np.ndarray,
         ctx_rgb: np.ndarray,
-        ctx_mask: np.ndarray,
+        ctx_prompt: np.ndarray,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         local_img = Image.fromarray(local_rgb.astype(np.uint8)).convert("RGB")
         ctx_img = Image.fromarray(ctx_rgb.astype(np.uint8)).convert("RGB")
-        mask_img = Image.fromarray(ctx_mask.astype(np.uint8)).convert("L")
+        prompt_img = Image.fromarray(ctx_prompt.astype(np.uint8)).convert("L")
 
         if torch.rand(()) < 0.5:
             local_img = TF.hflip(local_img)
             ctx_img = TF.hflip(ctx_img)
-            mask_img = TF.hflip(mask_img)
+            prompt_img = TF.hflip(prompt_img)
         if torch.rand(()) < 0.5:
             local_img = TF.vflip(local_img)
             ctx_img = TF.vflip(ctx_img)
-            mask_img = TF.vflip(mask_img)
+            prompt_img = TF.vflip(prompt_img)
         if torch.rand(()) < 0.5:
             angle = int(torch.randint(1, 4, ()).item()) * 90
             local_img = TF.rotate(local_img, angle)
             ctx_img = TF.rotate(ctx_img, angle)
-            mask_img = TF.rotate(mask_img, angle)
+            prompt_img = TF.rotate(prompt_img, angle)
 
         if torch.rand(()) < 0.4:
             brightness = float(torch.empty(()).uniform_(0.90, 1.10).item())
@@ -90,21 +90,21 @@ class PreprocessedPCPCDataset(Dataset):
             local_img = TF.adjust_contrast(local_img, contrast)
             ctx_img = TF.adjust_contrast(ctx_img, contrast)
 
-        prompt = (np.asarray(mask_img) > 0).astype(np.float32)[None, ...]
+        prompt = (np.asarray(prompt_img) > 0).astype(np.float32)[None, ...]
         return self._rgb_tensor(local_img), self._rgb_tensor(ctx_img), torch.from_numpy(prompt)
 
     def __getitem__(self, idx: int):
         idx = int(idx)
         local_rgb = self.local_rgb[idx].permute(1, 2, 0).numpy()
         ctx_rgb = self.ctx_rgb[idx].permute(1, 2, 0).numpy()
-        ctx_mask = self.ctx_mask[idx].numpy()
+        ctx_prompt = self.ctx_prompt[idx].numpy()
 
         if self.mode == "train":
-            local_rgb_t, ctx_rgb_t, prompt = self._apply_train_aug(local_rgb, ctx_rgb, ctx_mask)
+            local_rgb_t, ctx_rgb_t, prompt = self._apply_train_aug(local_rgb, ctx_rgb, ctx_prompt)
         else:
             local_rgb_t = self._rgb_tensor(Image.fromarray(local_rgb.astype(np.uint8)).convert("RGB"))
             ctx_rgb_t = self._rgb_tensor(Image.fromarray(ctx_rgb.astype(np.uint8)).convert("RGB"))
-            prompt = torch.from_numpy((ctx_mask > 0).astype(np.float32)[None, ...])
+            prompt = torch.from_numpy((ctx_prompt > 0).astype(np.float32)[None, ...])
 
         return {
             "local_rgb": local_rgb_t,

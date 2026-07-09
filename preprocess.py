@@ -90,13 +90,16 @@ def crop_centered_np(arr: np.ndarray, x: int, y: int, size: int, pad_mode: str) 
     crop = padded[yp - r:yp + r, xp - r:xp + r]
     return crop
 
-def resize_rgb_np(arr: np.ndarray, size: int) -> np.ndarray:
-    img = Image.fromarray(arr.astype(np.uint8)).convert('RGB')
-    return np.array(img.resize((size, size), resample=Image.BILINEAR))
-
-def resize_mask_np(arr: np.ndarray, size: int) -> np.ndarray:
-    img = Image.fromarray(arr.astype(np.uint8)).convert('L')
-    return np.array(img.resize((size, size), resample=Image.NEAREST))
+def crop_centered_valid_np(arr: np.ndarray, x: int, y: int, size: int) -> Optional[np.ndarray]:
+    r = size // 2
+    x0, x1 = int(x) - r, int(x) + r
+    y0, y1 = int(y) - r, int(y) + r
+    if x0 < 0 or y0 < 0 or x1 > arr.shape[1] or y1 > arr.shape[0]:
+        return None
+    crop = arr[y0:y1, x0:x1]
+    if crop.shape[0] != size or crop.shape[1] != size:
+        return None
+    return crop
 
 def make_binary_mask(mask_ids: np.ndarray, positive_ids: Iterable[int]) -> np.ndarray:
     return np.isin(mask_ids, list(positive_ids)).astype(np.uint8)
@@ -107,6 +110,7 @@ class PointItem:
     x: int
     y: int
     cls: int
+    label_id: int
 
 def sample_points_from_mask_notebook(rng, mask_bool: np.ndarray, k: int) -> List[Tuple[int, int]]:
     ys, xs = np.where(mask_bool)
@@ -130,7 +134,31 @@ def sample_points_from_mask(rng, mask_bool: np.ndarray, k: int, min_distance: in
                 break
     return chosen
 
-def build_point_index(ds, split, mode, rng, color_to_id, samples_per_class_per_image, samples_per_image_eval, balanced_eval, min_distance):
+def sample_labeled_points(
+    rng,
+    mask_ids: np.ndarray,
+    valid_coords_mask: np.ndarray,
+    k: int,
+    min_distance: int,
+) -> List[Tuple[int, int, int, int]]:
+    ys, xs = np.where(valid_coords_mask)
+    if len(xs) == 0 or k <= 0:
+        return []
+    order = rng.permutation(len(xs))
+    chosen: List[Tuple[int, int, int, int]] = []
+    min_d2 = float(min_distance * min_distance)
+    for idx in order:
+        x, y = int(xs[idx]), int(ys[idx])
+        label_id = int(mask_ids[y, x])
+        if label_id not in ID_TO_POINT_CLASS:
+            continue
+        if all((x - cx) ** 2 + (y - cy) ** 2 >= min_d2 for cx, cy, _, _ in chosen):
+            chosen.append((x, y, ID_TO_POINT_CLASS[label_id], label_id))
+            if len(chosen) >= k:
+                break
+    return chosen
+
+def build_point_index(ds, split, mode, rng, color_to_id, samples_per_class_per_image, samples_per_image_eval, balanced_eval, min_distance, context_crop):
     points: List[PointItem] = []
     for i in tqdm(range(len(ds)), desc=f'Indexing {split}/{mode} points'):
         ex = ds[int(i)]
@@ -139,32 +167,25 @@ def build_point_index(ds, split, mode, rng, color_to_id, samples_per_class_per_i
             mask = Image.fromarray(np.asarray(mask))
         mask_ids = pil_mask_to_ids(mask, color_to_id)
         
-        if mode == 'train' or balanced_eval:
-            points_per_image = 2 * samples_per_class_per_image
-            if balanced_eval:
-                points_per_image = samples_per_image_eval
-            alive_mask = np.isin(mask_ids, ALIVE_IDS)
-            bleached_mask = np.isin(mask_ids, BLEACHED_IDS)
-            has_alive = bool(alive_mask.any())
-            has_bleached = bool(bleached_mask.any())
-            if has_alive and has_bleached:
-                n_alive = points_per_image // 2
-                class_specs = [(alive_mask, 0, n_alive), (bleached_mask, 1, points_per_image - n_alive)]
-            elif has_alive:
-                class_specs = [(alive_mask, 0, points_per_image)]
-            elif has_bleached:
-                class_specs = [(bleached_mask, 1, points_per_image)]
-            else:
-                class_specs = []
-            for cls_mask, cls, cls_k in class_specs:
-                pts = sample_points_from_mask(rng, cls_mask, cls_k, min_distance)
-                points.extend(PointItem(i, x, y, cls) for x, y in pts)
-        else:
-            coral_mask = np.isin(mask_ids, CORAL_TISSUE_IDS)
-            for x, y in sample_points_from_mask(rng, coral_mask, samples_per_image_eval, min_distance):
-                center_id = int(mask_ids[y, x])
-                if center_id in ID_TO_POINT_CLASS:
-                    points.append(PointItem(i, x, y, ID_TO_POINT_CLASS[center_id]))
+        # Filter out coordinates near borders where crops would go out of bounds
+        H, W = mask_ids.shape
+        r = context_crop // 2
+        valid_coords_mask = np.zeros_like(mask_ids, dtype=bool)
+        if H >= 2 * r and W >= 2 * r:
+            valid_coords_mask[r : H - r + 1, r : W - r + 1] = True
+
+        points_per_image = 2 * samples_per_class_per_image if mode == 'train' else samples_per_image_eval
+        sampled = sample_labeled_points(
+            rng=rng,
+            mask_ids=mask_ids,
+            valid_coords_mask=valid_coords_mask,
+            k=points_per_image,
+            min_distance=min_distance,
+        )
+        points.extend(
+            PointItem(i, x, y, cls, label_id)
+            for x, y, cls, label_id in sampled
+        )
     return points
 
 # Global variables for worker processes
@@ -180,7 +201,7 @@ def init_worker(hf_name, split):
         worker_ds = load_dataset(hf_name, split=split)
 
 def process_single_image(args):
-    image_idx, pts, color_to_id, local_crop, context_crop, input_size = args
+    image_idx, pts, color_to_id, local_crop, context_crop = args
     global worker_ds
     
     ex = worker_ds[int(image_idx)]
@@ -200,23 +221,23 @@ def process_single_image(args):
     else:
         mask = label_data
     mask_ids = pil_mask_to_ids(mask, color_to_id)
-    coral_prompt = make_binary_mask(mask_ids, CORAL_TISSUE_IDS)
     
     results = []
     for pt in pts:
-        local_rgb = crop_centered_np(rgb, pt.x, pt.y, local_crop, pad_mode='reflect')
-        ctx_rgb = crop_centered_np(rgb, pt.x, pt.y, context_crop, pad_mode='reflect')
-        ctx_mask = crop_centered_np(coral_prompt, pt.x, pt.y, context_crop, pad_mode='edge')
-        
-        local_rgb = resize_rgb_np(local_rgb, input_size)
-        ctx_rgb = resize_rgb_np(ctx_rgb, input_size)
-        ctx_mask = resize_mask_np(ctx_mask, input_size)
+        local_rgb = crop_centered_valid_np(rgb, pt.x, pt.y, local_crop)
+        ctx_rgb = crop_centered_valid_np(rgb, pt.x, pt.y, context_crop)
+        ctx_mask_ids = crop_centered_valid_np(mask_ids, pt.x, pt.y, context_crop)
+        if local_rgb is None or ctx_rgb is None or ctx_mask_ids is None:
+            continue
+        ctx_prompt = make_binary_mask(ctx_mask_ids, CORAL_TISSUE_IDS)
         
         results.append({
             'local_rgb': local_rgb.transpose(2, 0, 1), # [C, H, W]
             'ctx_rgb': ctx_rgb.transpose(2, 0, 1), # [C, H, W]
-            'ctx_mask': ctx_mask, # [H, W]
-            'y': pt.cls
+            'ctx_mask_ids': ctx_mask_ids, # [H, W]
+            'ctx_prompt': ctx_prompt, # [H, W]
+            'y': pt.cls,
+            'label_id': pt.label_id,
         })
     return results
 
@@ -232,7 +253,6 @@ def preprocess_split(
     seed: int,
     local_crop: int,
     context_crop: int,
-    input_size: int,
     label2color_json: Optional[str]
 ):
     print(f"\n--- Preprocessing split: {split} (mode={mode}) ---")
@@ -253,7 +273,8 @@ def preprocess_split(
         samples_per_class_per_image=samples_per_class_per_image,
         samples_per_image_eval=samples_per_image_eval,
         balanced_eval=balanced_eval,
-        min_distance=min_distance
+        min_distance=min_distance,
+        context_crop=context_crop
     )
     print(f"Total sampled points for {split}: {len(points)}")
     
@@ -267,7 +288,7 @@ def preprocess_split(
     for img_idx, pts in points_by_image.items():
         tasks.append((
             img_idx, pts, color_to_id,
-            local_crop, context_crop, input_size
+            local_crop, context_crop
         ))
         
     # 2. Multiprocessing extraction
@@ -284,14 +305,18 @@ def preprocess_split(
     print(f"Stacking tensors for {split}...")
     local_rgb_list = [torch.from_numpy(r['local_rgb']) for r in all_results]
     ctx_rgb_list = [torch.from_numpy(r['ctx_rgb']) for r in all_results]
-    ctx_mask_list = [torch.from_numpy(r['ctx_mask']) for r in all_results]
+    ctx_mask_ids_list = [torch.from_numpy(r['ctx_mask_ids']) for r in all_results]
+    ctx_prompt_list = [torch.from_numpy(r['ctx_prompt']) for r in all_results]
     y_list = [r['y'] for r in all_results]
+    label_id_list = [r['label_id'] for r in all_results]
     
     data_dict = {
         'local_rgb': torch.stack(local_rgb_list).byte(), # byte tensor [N, 3, H, W]
         'ctx_rgb': torch.stack(ctx_rgb_list).byte(),     # byte tensor [N, 3, H, W]
-        'ctx_mask': torch.stack(ctx_mask_list).byte(),   # byte tensor [N, H, W]
-        'y': torch.tensor(y_list, dtype=torch.long)      # long tensor [N]
+        'ctx_mask_ids': torch.stack(ctx_mask_ids_list).byte(), # byte tensor [N, H, W]
+        'ctx_prompt': torch.stack(ctx_prompt_list).byte(),     # byte tensor [N, H, W]
+        'y': torch.tensor(y_list, dtype=torch.long),           # long tensor [N]
+        'label_id': torch.tensor(label_id_list, dtype=torch.long), # long tensor [N]
     }
     
     output_file = output_dir / f"{split}.pt"
@@ -314,11 +339,10 @@ def main():
         samples_per_class_per_image=5,
         samples_per_image_eval=10,
         balanced_eval=False,
-        min_distance=32,
+        min_distance=128,
         seed=42,
         local_crop=224,
         context_crop=512,
-        input_size=224,
         label2color_json=LABEL2COLOR_JSON
     )
     
@@ -331,11 +355,10 @@ def main():
         samples_per_class_per_image=5,
         samples_per_image_eval=10,
         balanced_eval=True,
-        min_distance=32,
+        min_distance=128,
         seed=42,
         local_crop=224,
         context_crop=512,
-        input_size=224,
         label2color_json=LABEL2COLOR_JSON
     )
     
@@ -348,11 +371,10 @@ def main():
         samples_per_class_per_image=5,
         samples_per_image_eval=10,
         balanced_eval=True,
-        min_distance=32,
+        min_distance=128,
         seed=42,
         local_crop=224,
         context_crop=512,
-        input_size=224,
         label2color_json=LABEL2COLOR_JSON
     )
 

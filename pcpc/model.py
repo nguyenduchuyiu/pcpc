@@ -80,13 +80,13 @@ class PromptedCoralPointClassifier(nn.Module):
     """SAM-style prompted point classifier with mask-biased cross-attention.
 
     Inputs:
-      local_rgb: [B, 3, 224, 224]
+      local_rgb: [B, 3, H, W]
           Local crop centered at the queried point. Supplies fine visual evidence.
 
-      ctx_rgb: [B, 3, 224, 224]
-          Larger context crop, resized to 224. Supplies surrounding reef context.
+      ctx_rgb: [B, 3, H, W]
+          Larger context crop. The model resizes RGB inputs for the encoder.
 
-      prompt: [B, 1, 224, 224]
+      prompt: [B, 1, H, W]
           coral/non-coral mask for the context crop.
 
     Decoder:
@@ -115,6 +115,7 @@ class PromptedCoralPointClassifier(nn.Module):
             num_classes=0,
         )
         self.feat_dim = self.rgb_encoder.num_features
+        self.encoder_input_size = tuple(self.rgb_encoder.default_cfg["input_size"][-2:])
 
         if rgb_ckpt:
             self._load_rgb_checkpoint(rgb_ckpt)
@@ -169,6 +170,16 @@ class PromptedCoralPointClassifier(nn.Module):
             )
         return tokens
 
+    def resize_for_encoder(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[-2:] == self.encoder_input_size:
+            return x
+        return F.interpolate(
+            x,
+            size=self.encoder_input_size,
+            mode="bilinear",
+            align_corners=False,
+        )
+
     @staticmethod
     def split_cls_patch_tokens(tokens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         cls = tokens[:, 0]
@@ -186,6 +197,9 @@ class PromptedCoralPointClassifier(nn.Module):
         return mask_small.flatten(1)  # [B,N]
 
     def forward(self, local_rgb: torch.Tensor, ctx_rgb: torch.Tensor, prompt: torch.Tensor):
+        local_rgb = self.resize_for_encoder(local_rgb)
+        ctx_rgb = self.resize_for_encoder(ctx_rgb)
+
         local_tokens = self.encode_tokens(local_rgb)
         ctx_tokens = self.encode_tokens(ctx_rgb)
 
